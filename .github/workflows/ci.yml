@@ -1,0 +1,86 @@
+name: CI — Validación de Calidad
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  calidad:
+    name: Pruebas, Tipos, Lint y Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      # Node 22 LTS coincide con Dockerfile (node:22-alpine) y soporta
+      # node:module (registerHooks) y ejecución nativa de .ts en node --test.
+      - name: Configurar Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Preparar directorio de logs
+        shell: bash
+        run: mkdir -p "${{ runner.temp }}/ci-logs"
+
+      - name: Instalar dependencias (npm ci)
+        shell: bash
+        run: |
+          set -o pipefail
+          npm ci 2>&1 | tee "${{ runner.temp }}/ci-logs/01-npm-ci.log"
+
+      - name: Ejecutar pruebas unitarias
+        shell: bash
+        run: |
+          set -o pipefail
+          node --test tests/embarque.test.mjs tests/validacion.test.mjs 2>&1 | tee "${{ runner.temp }}/ci-logs/02-unit-tests.log"
+
+      # En un checkout limpio no existen .next/types ni next-env.d.ts (están en
+      # .gitignore). `next typegen` genera LayoutProps/PageProps sin compilar.
+      - name: Verificar tipos de TypeScript
+        shell: bash
+        run: |
+          set -o pipefail
+          npx next typegen 2>&1 | tee "${{ runner.temp }}/ci-logs/03-next-typegen.log"
+          npx tsc --noEmit 2>&1 | tee "${{ runner.temp }}/ci-logs/04-tsc.log"
+
+      - name: Ejecutar ESLint
+        shell: bash
+        run: |
+          set -o pipefail
+          npx eslint . 2>&1 | tee "${{ runner.temp }}/ci-logs/05-eslint.log"
+
+      - name: Compilar build de producción
+        shell: bash
+        env:
+          # Valores ficticios únicamente para compilar sin conectarse a servicios reales.
+          NEXT_PUBLIC_SUPABASE_URL: https://ci-placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-placeholder-anon-key
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee "${{ runner.temp }}/ci-logs/06-next-build.log"
+
+      - name: Subir logs de ejecución como artefacto
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-logs/
+          if-no-files-found: ignore
+          retention-days: 7
